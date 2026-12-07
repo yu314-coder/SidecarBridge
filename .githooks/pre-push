@@ -3,14 +3,18 @@
 
 Install in this clone's hooks directory, or use .githooks as core.hooksPath
 if the clone does not already have custom hooks. No network calls are made.
+Run with --all-refs to check all reachable history in a local mirror.
 """
 import codecs
 import fnmatch
+import html
 from itertools import chain
 import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
+from urllib.parse import unquote
 import zipfile
 
 
@@ -25,11 +29,16 @@ def private_path(path):
     return (path.startswith("diagnostics/") or
             any("/" + item + "/" in wrapped for item in (
                 ".codex/sessions", ".codex/archived_sessions", ".claude/projects",
-                ".claude/transcripts", ".codex/log", ".codex/logs")) or
+                ".claude/transcripts", ".claude/sessions", ".claude/session-memory",
+                ".codex/memories", ".codex/rollout_summaries", ".codex/log", ".codex/logs")) or
             any(wrapped.endswith("/" + item + "/") for item in (
                 ".codex/history.jsonl", ".codex/session_index.jsonl", ".claude/history.jsonl")) or
             ("/.codex/" in wrapped and re.fullmatch(r"(?:state|logs)_.*\.sqlite.*", leaf)) or
             leaf in ("conversations.json", "chat.html") or
+            re.search(r"(?:^|[._ -])(?:(?:claude(?:[._ -]code)?|codex|chatgpt)[._ -]+"
+                      r"(?:chats?|conversations?|transcripts?|handoffs?|session[._ -]notes?)|"
+                      r"(?:chats?|conversations?|transcripts?|handoffs?)[._ -]+(?:with[._ -]+)?"
+                      r"(?:claude|codex|chatgpt))(?=[._ -]|$)", leaf) or
             any(fnmatch.fnmatchcase(leaf, pattern) for pattern in (
                 "rollout-*.jsonl", "chatgpt-export*.zip", "claude-export*.zip", "codex-export*.zip")))
 
@@ -38,12 +47,44 @@ def rx(pattern):
     return re.compile(pattern, re.IGNORECASE | re.MULTILINE)
 
 
-link = rx(rb"https?://(?:www\.)?(?:(?:chatgpt\.com|chat\.openai\.com)/(?:share/|c/|codex/(?:tasks?/|task_)|s/cd_)|claude\.ai/(?:share/|chat/|code/))[\w-]{8,}")
-export_header = rx(rb'"type"\s*:\s*"session_meta"|"chat_messages"\s*:\s*\[')
-user_json = rx(rb'"(?:role|sender)"\s*:\s*"(?:user|human)"')
-agent_json = rx(rb'"(?:role|sender)"\s*:\s*"assistant"')
-user_line = rx(r'^[ \t>]*(?:#{1,6}[ \t]+)?\*{0,2}(?:user|human|you(?: said)?|使用者|用戶|用户|你說|你说)\*{0,2}[ \t]*(?::|：|\r?$)'.encode())
-agent_line = rx(r'^[ \t>]*(?:#{1,6}[ \t]+)?\*{0,2}(?:assistant|(?:claude(?: code)?|codex|chatgpt)(?: said| 說| 说)?|助理|助手)\*{0,2}[ \t]*(?::|：|\r?$)'.encode())
+name = r"(?<![a-z0-9_])(?:claude(?:[ \t]+code)?|codex(?:[ \t]+cli)?|chatgpt)(?![a-z0-9_])"
+# Match at a line start, after comment markers, or inside a quoted string.
+# Names on their own, ordinary tool instructions, and typed fields are not chat.
+start = r"""(?:^[ \t>]*(?:[-+*][ \t]+)?|(?:/{2,3}|/\*+|[#]{1,6}|["']{1,3})[ \t>]*)"""
+prefix = start + r"[\[*_]{0,2}"
+# Two type declarations in a data model are not labelled messages.
+typed_field = r"(?![ \t]*(?:str|int|bool|float|dict|list|set|tuple|Optional|None)(?:[ \t]*(?:[=;#\[]|\r?$)))"
+suffix = r"[\]*_]{0,2}[ \t]*(?::" + typed_field + r"|\r?$)"
+user_line = rx(prefix + r"(?:user|human|you(?: said)?|使用者|用戶|用户|你說|你说)" + suffix)
+agent_line = rx(prefix + r"(?:assistant|" + name + r"(?: said)?|助理|助手)" + suffix)
+named_turn = rx(prefix + r"(?:" + name + r"|(?-i:Assistant)|assistant (?:said|replied)|助理|助手)"
+                r"(?:[ \t]+(?:said|replied|answered|responded))?[\]*_]{0,2}[ \t]*:"
+                + typed_field + r"|"
+                + start + r"\[" + name + r"\](?=[ \t]+\S)")
+origin = rx(r"(?:" + name + r"[ \t]+(?:(?:previously|also|then|had)[ \t]+){0,2}"
+            r"(?:said|replied|responded|suggested|recommended|explained|told me|answered|wrote back)\b|"
+            r"\b(?:asked|prompted)[ \t]+" + name + r"[ \t]+(?:to|about|whether|how|why|for|if)\b|"
+            r"\b(?:chat|conversation|thread|transcript|reply|answer|response|prompt|session|discussion|suggestion|notes?)"
+            r"[ \t]+(?:with|from|to|by)[ \t]+" + name + r"|"
+            r"\b(?:copied from|according to)[ \t]+" + name + r"|\bper[ \t]+" + name + r"[,:]|"
+            + name + r"(?:['’]s)?[ \t]+(?:chat|conversation|session|thread)[ \t]+"
+            r"(?:notes?|summary|excerpt|handoff)\b|"
+            r"\b(?:from|in|during|per|see|our|my|previous|prior|earlier)[ \t]+"
+            r"(?:(?:our|my|the|a|last|prior|previous|earlier|private|saved)[ \t]+){0,3}" + name +
+            r"(?:['’]s)?[ \t]+(?:chat|conversation|thread|reply|transcript|session|discussion)\b|"
+            + name + r"\s*(?:說|说|建議|建议|回覆|回复|提到)|(?:和|與|与|跟)\s*" + name +
+            r"\s*的?\s*(?:對話|对话|聊天|討論|讨论))")
+link = rx(r"(?:(?:https?://)?(?:www\.)?(?:(?:chatgpt\.com|chat\.openai\.com)/"
+          r"(?:share/|c/|g/[\w-]+/c/|codex/(?:tasks?/|task_)|s/cd_)|claude\.ai/(?:share/|chat/|code/))"
+          r"|(?:codex|claude)://(?:threads?|sessions?|chats?|tasks?)/)[\w-]{8,}")
+uuid = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+session_pointer = rx(r"\brollout-\d{4}-\d{2}-\d{2}[^/\\\s]{0,45}-" + uuid + r"\.jsonl\b|"
+                     r"\.claude[/\\]projects[/\\][^/\\\s]+[/\\]" + uuid + r"\.jsonl\b|"
+                     r"\b(?:claude[ \t]+--resume|codex[ \t]+(?:exec[ \t]+)?resume)[ \t]+['\"]?" + uuid)
+export_header = rx(r"""["']type["']\s*:\s*["'](?:session_meta|turn_context|response_item)["']|["']chat_messages["']\s*:\s*\[""")
+user_json = rx(r"""["'](?:role|sender)["']\s*:\s*["'](?:user|human)["']""")
+agent_json = rx(r"""["'](?:role|sender)["']\s*:\s*["']assistant["']""")
+invisible = dict.fromkeys((0x200b, 0x200c, 0x200d, 0x2060, 0xfeff))
 
 
 def chunks(pipe, size):
@@ -70,30 +111,47 @@ def inspect(pipe, size):
                     return any(private_path(name) for name in archive.namelist())
             except zipfile.BadZipFile:
                 return False
-    utf16 = first.startswith((b"\xff\xfe", b"\xfe\xff"))
-    decoder = codecs.getincrementaldecoder("utf-16")(errors="replace") if utf16 else None
-    if first.startswith(b"\xef\xbb\xbf"):
-        first = first[3:]
-    if not utf16 and b"\x00" in first:
-        for _ in pieces:
-            pass
-        return False
+    if first.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encoding = "utf-32"
+    elif first.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-8-sig"
+    if encoding == "utf-8-sig" and b"\x00" in first:
+        # Plain Windows text may be UTF-16 without a byte order mark. Random
+        # binary images do not have a consistent alternating zero-byte lane.
+        sample = first[:2048]
+        even, odd = sample[::2], sample[1::2]
+        if len(odd) >= 8 and odd.count(0) > len(odd)*0.6 and even.count(0) < len(even)*0.1:
+            encoding = "utf-16-le"
+        elif len(odd) >= 8 and even.count(0) > len(even)*0.6 and odd.count(0) < len(odd)*0.1:
+            encoding = "utf-16-be"
+        else:
+            for _ in pieces:
+                pass
+            return False
+    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
     matched = [False] * 4
-    tail = b""
+    tail = ""
     blocked = False
     for part in chain((first,), pieces):
-        text = tail + (decoder.decode(part).encode("utf-8") if decoder else part)
+        raw = tail + decoder.decode(part)
+        tail = raw[-2048:]  # Preserve split markers and escapes between chunks.
         if not blocked:
-            blocked = bool(link.search(text) or export_header.search(text))
+            text = unquote(raw) if "%" in raw else raw
+            if "&" in text:
+                text = html.unescape(text)
+            if not text.isascii():
+                text = unicodedata.normalize("NFKC", text).translate(invisible)
+            blocked = any(p.search(text) for p in (link, session_pointer, export_header, named_turn, origin))
             for i, expr in enumerate((user_json, agent_json, user_line, agent_line)):
                 if not matched[i]:
                     matched[i] = bool(expr.search(text))
             blocked = blocked or (matched[0] and matched[1]) or (matched[2] and matched[3])
-        tail = text[-2048:]
     return blocked
 
 
-def check():
+def proposed_objects():
     tips, bases = set(), set()
     for line in sys.stdin.buffer:
         _, tip, _, before = line.split()
@@ -103,9 +161,14 @@ def check():
                     ["git", "cat-file", "-e", before], stderr=subprocess.DEVNULL).returncode == 0:
                 bases.add(before)
     if not tips:  # Deleting a ref uploads no objects.
-        return
+        return []
     revs = b"\n".join(sorted(tips) + [b"^" + base for base in sorted(bases)]) + b"\n"
-    ids = git("rev-list", "--objects", "--no-object-names", "--stdin", data=revs).splitlines()
+    return git("rev-list", "--objects", "--no-object-names", "--stdin", data=revs).splitlines()
+
+
+def check():
+    ids = (git("rev-list", "--objects", "--no-object-names", "--all").splitlines()
+           if sys.argv[1:] == ["--all-refs"] else proposed_objects())
     with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as objects:
         try:
