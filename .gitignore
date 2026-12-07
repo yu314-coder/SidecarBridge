@@ -3,6 +3,8 @@
 /diagnostics/
 **/.codex/sessions/
 **/.codex/archived_sessions/
+**/.codex/memories/
+**/.codex/rollout_summaries/
 **/.codex/history.jsonl
 **/.codex/session_index.jsonl
 **/.codex/log/
@@ -11,6 +13,8 @@
 **/.codex/logs_*.sqlite*
 **/.claude/projects/
 **/.claude/transcripts/
+**/.claude/sessions/
+**/.claude/session-memory/
 **/.claude/history.jsonl
 rollout-*.jsonl
 conversations.json
