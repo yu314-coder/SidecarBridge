@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Local pre-push check for private assistant sessions; never prints matched text.
+
+Install in this clone's hooks directory, or use .githooks as core.hooksPath
+if the clone does not already have custom hooks. No network calls are made.
+"""
+import codecs
+import fnmatch
+from itertools import chain
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+def git(*args, data=None):
+    return subprocess.check_output(["git", *args], input=data)
+
+
+def private_path(path):
+    path = path.replace("\\", "/").lower().strip("/")
+    leaf = path.rsplit("/", 1)[-1]
+    wrapped = "/" + path + "/"
+    return (path.startswith("diagnostics/") or
+            any("/" + item + "/" in wrapped for item in (
+                ".codex/sessions", ".codex/archived_sessions", ".claude/projects",
+                ".claude/transcripts", ".codex/log", ".codex/logs")) or
+            any(wrapped.endswith("/" + item + "/") for item in (
+                ".codex/history.jsonl", ".codex/session_index.jsonl", ".claude/history.jsonl")) or
+            ("/.codex/" in wrapped and re.fullmatch(r"(?:state|logs)_.*\.sqlite.*", leaf)) or
+            leaf in ("conversations.json", "chat.html") or
+            any(fnmatch.fnmatchcase(leaf, pattern) for pattern in (
+                "rollout-*.jsonl", "chatgpt-export*.zip", "claude-export*.zip", "codex-export*.zip")))
+
+
+def rx(pattern):
+    return re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+
+
+link = rx(rb"https?://(?:www\.)?(?:(?:chatgpt\.com|chat\.openai\.com)/(?:share/|c/|codex/(?:tasks?/|task_)|s/cd_)|claude\.ai/(?:share/|chat/|code/))[\w-]{8,}")
+export_header = rx(rb'"type"\s*:\s*"session_meta"|"chat_messages"\s*:\s*\[')
+user_json = rx(rb'"(?:role|sender)"\s*:\s*"(?:user|human)"')
+agent_json = rx(rb'"(?:role|sender)"\s*:\s*"assistant"')
+user_line = rx(r'^[ \t>]*(?:#{1,6}[ \t]+)?\*{0,2}(?:user|human|you(?: said)?|使用者|用戶|用户|你說|你说)\*{0,2}[ \t]*(?::|：|\r?$)'.encode())
+agent_line = rx(r'^[ \t>]*(?:#{1,6}[ \t]+)?\*{0,2}(?:assistant|(?:claude(?: code)?|codex|chatgpt)(?: said| 說| 说)?|助理|助手)\*{0,2}[ \t]*(?::|：|\r?$)'.encode())
+
+
+def chunks(pipe, size):
+    while size:
+        part = pipe.read(min(128 * 1024, size))
+        if not part:
+            raise ValueError("incomplete Git object")
+        size -= len(part)
+        yield part
+
+
+def inspect(pipe, size):
+    pieces = chunks(pipe, size)
+    first = next(pieces, b"")
+    if first.startswith(b"PK\x03\x04"):
+        # Even a renamed export ZIP should not publish conventional chat
+        # members. Inspect names only; do not extract or execute anything.
+        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as tmp:
+            tmp.write(first)
+            for part in pieces:
+                tmp.write(part)
+            try:
+                with zipfile.ZipFile(tmp) as archive:
+                    return any(private_path(name) for name in archive.namelist())
+            except zipfile.BadZipFile:
+                return False
+    utf16 = first.startswith((b"\xff\xfe", b"\xfe\xff"))
+    decoder = codecs.getincrementaldecoder("utf-16")(errors="replace") if utf16 else None
+    if first.startswith(b"\xef\xbb\xbf"):
+        first = first[3:]
+    if not utf16 and b"\x00" in first:
+        for _ in pieces:
+            pass
+        return False
+    matched = [False] * 4
+    tail = b""
+    blocked = False
+    for part in chain((first,), pieces):
+        text = tail + (decoder.decode(part).encode("utf-8") if decoder else part)
+        if not blocked:
+            blocked = bool(link.search(text) or export_header.search(text))
+            for i, expr in enumerate((user_json, agent_json, user_line, agent_line)):
+                if not matched[i]:
+                    matched[i] = bool(expr.search(text))
+            blocked = blocked or (matched[0] and matched[1]) or (matched[2] and matched[3])
+        tail = text[-2048:]
+    return blocked
+
+
+def check():
+    tips, bases = set(), set()
+    for line in sys.stdin.buffer:
+        _, tip, _, before = line.split()
+        if tip.strip(b"0"):
+            tips.add(tip)
+            if before.strip(b"0") and subprocess.run(
+                    ["git", "cat-file", "-e", before], stderr=subprocess.DEVNULL).returncode == 0:
+                bases.add(before)
+    if not tips:  # Deleting a ref uploads no objects.
+        return
+    revs = b"\n".join(sorted(tips) + [b"^" + base for base in sorted(bases)]) + b"\n"
+    ids = git("rev-list", "--objects", "--no-object-names", "--stdin", data=revs).splitlines()
+    with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as objects:
+        try:
+            for oid in ids:
+                objects.stdin.write(oid + b"\n")
+                objects.stdin.flush()
+                _, kind, n = objects.stdout.readline().split()
+                size = int(n)
+                if kind == b"commit":
+                    # A benign old blob renamed to an export path is also blocked.
+                    paths = git("diff-tree", "--root", "-m", "--no-commit-id", "-r",
+                                "--name-only", "--no-renames", "--diff-filter=AMCT", "-z", oid)
+                    if any(private_path(p.decode("utf-8", "replace")) for p in paths.split(b"\x00") if p):
+                        raise ValueError("private file/directory in a proposed commit")
+                if kind in (b"blob", b"tag", b"commit"):
+                    if inspect(objects.stdout, size):
+                        raise ValueError("recognizable chat export, transcript, or shared-chat link")
+                else:
+                    for _ in chunks(objects.stdout, size):
+                        pass
+                if objects.stdout.read(1) != b"\n":
+                    raise ValueError("invalid Git object framing")
+        finally:
+            objects.stdin.close()
+            objects.stdout.close()
+
+
+if __name__ == "__main__":
+    try:
+        check()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        # Avoid printing any transcript, private link, or path to a shared log.
+        print("Local privacy check blocked the push: " +
+              (str(error) if type(error) is ValueError and str(error) in {
+                  "private file/directory in a proposed commit",
+                  "recognizable chat export, transcript, or shared-chat link"} else "could not check Git objects") +
+              ". Inspect the proposed commits locally.", file=sys.stderr)
+        sys.exit(1)
