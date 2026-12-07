@@ -1,3 +1,24 @@
+# Keep private chat exports and recorded QA sessions out of Git.
+# Shared project instructions and assistant configuration are still allowed.
+/diagnostics/
+**/.codex/sessions/
+**/.codex/archived_sessions/
+**/.codex/history.jsonl
+**/.codex/session_index.jsonl
+**/.codex/log/
+**/.codex/logs/
+**/.codex/state_*.sqlite*
+**/.codex/logs_*.sqlite*
+**/.claude/projects/
+**/.claude/transcripts/
+**/.claude/history.jsonl
+rollout-*.jsonl
+conversations.json
+chat.html
+chatgpt-export*.zip
+claude-export*.zip
+codex-export*.zip
+
 .DS_Store
 .build/
 .derived*/
